@@ -19,6 +19,7 @@ except PackageNotFoundError:  # running from a source tree, not installed
 # Shorthands for the REST API, so `osm cat indices` reaches /_cat/indices. Any
 # other unrecognised first word is passed through as a path unchanged.
 RAW_ALIASES = {"cluster": "_cluster", "cat": "_cat", "nodes": "_nodes"}
+RAW_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
 
 
 # --------------------------------------------------------------------------
@@ -156,6 +157,10 @@ def do_policy_create(client, args):
     ism.print_policy_created(ism.create_policy(
         client, args.name, args.description, args.state, args.pattern,
         args.priority))
+
+
+def do_policy_apply(client, args):
+    ism.print_policy_applied(ism.apply_policy(client, args.file))
 
 
 def do_policy_version(client, args):
@@ -340,7 +345,9 @@ def build_parser():
         prog="osm",
         description="Manage OpenSearch clusters and OpenSearch Dashboards. "
                     "An unrecognised command is sent to the cluster as a REST "
-                    "path, so `osm _cluster/health` and `osm cat indices` work.",
+                    "path, so `osm _cluster/health` and `osm cat indices` work. "
+                    "Before such a path, -X METHOD picks the HTTP method "
+                    "(default GET) and -d JSON or -d @file sends a body.",
     )
     parser.add_argument("-t", "--target", metavar="NAME",
                         help="target from ~/.os-manager/config.json (default: the first)")
@@ -487,6 +494,14 @@ def _add_ism_commands(commands):
                         help="ism_template priority (default: 100)")
     create.set_defaults(run=do_policy_create)
 
+    apply = policy_cmds.add_parser(
+        "apply", help="create or overwrite a policy from a JSON file",
+        epilog="The file holds {\"policy\": {...}} and names the policy in "
+               "policy.policy_id. Enrolled indices keep the version they hold "
+               "until `ism change-policy` moves them.")
+    apply.add_argument("file", help="policy document to store")
+    apply.set_defaults(run=do_policy_apply)
+
     drift = policy_cmds.add_parser(
         "version", help="per-index policy version against the current one")
     drift.add_argument("index", nargs="?", help="index name or wildcard")
@@ -585,13 +600,24 @@ def _add_index_commands(commands):
 # Entry point
 # --------------------------------------------------------------------------
 
-def raw_query(client, tokens, announce):
+def raw_body(data):
+    """JSON body for a raw request: a literal, or `@file` to read one."""
+    if data is None:
+        return None
+    try:
+        return json.loads(Path(data[1:]).read_text() if data.startswith("@") else data)
+    except (OSError, ValueError) as error:
+        raise ApiError(f"-d/--data is not readable JSON: {error}")
+
+
+def raw_query(client, tokens, announce, method="GET", data=None):
     """Send an unrecognised command to the cluster as a REST path."""
     head, *rest = tokens
     path = "/".join([RAW_ALIASES.get(head, head), *rest])
+    body = raw_body(data)
     if announce:
         print(f"-> {client.name}")
-    response = client.request("GET", path)
+    response = client.request(method, path, json=body)
     try:
         show_json(response.json())
     except ValueError:
@@ -600,10 +626,18 @@ def raw_query(client, tokens, announce):
 
 
 def split_global_flags(parser, argv):
-    """Consume leading -t/-w/--global, which also apply to raw REST paths."""
-    target, workspace = None, None
+    """Consume leading -t/-w/--global and the raw-only -X/-d."""
+    target, workspace, method, data = None, None, None, None
     while argv:
-        if argv[0] in ("-t", "--target"):
+        if argv[0] in ("-X", "--request"):
+            if len(argv) < 2 or argv[1].upper() not in RAW_METHODS:
+                parser.error(f"-X/--request requires one of {', '.join(RAW_METHODS)}")
+            method, argv = argv[1].upper(), argv[2:]
+        elif argv[0] in ("-d", "--data"):
+            if len(argv) < 2:
+                parser.error("-d/--data requires a JSON body or @file")
+            data, argv = argv[1], argv[2:]
+        elif argv[0] in ("-t", "--target"):
             if len(argv) < 2:
                 parser.error("-t/--target requires a target name")
             target, argv = argv[1], argv[2:]
@@ -615,12 +649,12 @@ def split_global_flags(parser, argv):
             workspace, argv = GLOBAL_SCOPE, argv[1:]
         else:
             break
-    return target, workspace, argv
+    return target, workspace, method, data, argv
 
 
 def main():
     parser = build_parser()
-    target, workspace, argv = split_global_flags(parser, sys.argv[1:])
+    target, workspace, method, data, argv = split_global_flags(parser, sys.argv[1:])
 
     if not argv:
         parser.print_help()
@@ -628,13 +662,16 @@ def main():
 
     try:
         if argv[0].startswith("-") or argv[0] in parser.command_names:
+            if method or data:
+                parser.error("-X/--request and -d/--data only apply to a raw REST path")
             args = parser.parse_args(argv)
             if not hasattr(args, "run"):
                 parser.print_help()
                 return 1
             client = connect(args.target or target, args.workspace or workspace)
             return args.run(client, args) or 0
-        return raw_query(connect(target, workspace), argv, announce=target is None)
+        return raw_query(connect(target, workspace), argv, announce=target is None,
+                         method=method or "GET", data=data)
     except ApiError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

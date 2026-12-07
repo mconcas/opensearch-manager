@@ -102,3 +102,13 @@ osm _cat/allocation?v
 ```
 
 The global flags still apply, so `-t` selects the target as usual.
+
+The request is a `GET` unless `-X` names another method (`HEAD`, `POST`, `PUT`,
+`DELETE`). `-d` sends a JSON body, given literally or read from a file with
+`@file`. Both go before the path and are rejected in front of a wrapped command:
+
+```bash
+osm -X DELETE _plugins/_ism/policies/old-policy
+osm -X PUT -d '{"index": {"number_of_replicas": 0}}' logs-000001/_settings
+osm -X POST -d @reindex.json _reindex
+```

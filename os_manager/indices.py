@@ -115,21 +115,26 @@ def print_field_caps(result):
 # Index-pattern field cache
 # --------------------------------------------------------------------------
 
+META_FIELDS = ["_source", "_id", "_type", "_index", "_score"]
+
+
 def refresh_index_pattern(client, pattern_id, apply=False):
     """Rebuild a pattern's cached field list from the live mapping.
 
     Dashboards caches the field list inside the index-pattern saved object and
     only rewrites it when someone presses "Refresh field list"; until then,
     aggregations and controls cannot see fields added to the mapping since.
-    This is that button. Without `apply` nothing is written.
+    This is that button. With a Dashboards endpoint the list is the one
+    Dashboards builds itself, otherwise it is derived from _field_caps.
+    Without `apply` nothing is written.
     """
     if client.use_osd_api:
-        raise ApiError("Refresh needs direct .kibana access; this target is "
-                       "configured for the Dashboards API")
-
-    path = f".kibana/_doc/index-pattern:{pattern_id}"
-    source = client.fetch(path)["_source"]
-    pattern = source.get("index-pattern", {})
+        path = f"api/saved_objects/index-pattern/{pattern_id}"
+        pattern = client.fetch(path, osd=True)["attributes"]
+    else:
+        path = f".kibana/_doc/index-pattern:{pattern_id}"
+        source = client.fetch(path)["_source"]
+        pattern = source.get("index-pattern", {})
     title = pattern.get("title")
     if not title:
         raise ApiError(f"Index pattern '{pattern_id}' has no title")
@@ -140,9 +145,13 @@ def refresh_index_pattern(client, pattern_id, apply=False):
         cached = []
     by_name = {field["name"]: field for field in cached}
 
-    live = client.fetch(f"{title}/_field_caps", params={"fields": "*"}).get("fields", {})
-    fresh = _index_pattern_fields({name: spec for name, spec in live.items()
-                                   if not name.startswith("_")})
+    if client.use_osd_api:
+        fresh = client.fetch("api/index_patterns/_fields_for_wildcard", osd=True, params={
+            "pattern": title, "meta_fields": json.dumps(META_FIELDS)})["fields"]
+    else:
+        live = client.fetch(f"{title}/_field_caps", params={"fields": "*"}).get("fields", {})
+        fresh = _index_pattern_fields({name: spec for name, spec in live.items()
+                                       if not name.startswith("_")})
 
     # Meta fields (_source, _score, ...) and scripted fields are kept: some are
     # absent from _field_caps entirely and Dashboards preserves them too.
@@ -151,6 +160,7 @@ def refresh_index_pattern(client, pattern_id, apply=False):
     fresh = [f for f in fresh if f["name"] not in preserved_names]
     for field in fresh:
         field["count"] = by_name.get(field["name"], {}).get("count", 0)
+        field.setdefault("scripted", False)
 
     fields = sorted(preserved + fresh, key=lambda field: field["name"])
     result = {
@@ -164,8 +174,12 @@ def refresh_index_pattern(client, pattern_id, apply=False):
     }
     if apply:
         pattern["fields"] = json.dumps(fields)
-        source["index-pattern"] = pattern
-        client.fetch(path, method="PUT", json=source)
+        if client.use_osd_api:
+            client.fetch(path, method="PUT", osd=True,
+                         json={"attributes": {"fields": pattern["fields"]}})
+        else:
+            source["index-pattern"] = pattern
+            client.fetch(path, method="PUT", json=source)
         result["applied"] = True
     return result
 

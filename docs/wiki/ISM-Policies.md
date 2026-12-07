@@ -77,6 +77,22 @@ condition removes the transition entirely.
 of `--replace-pattern`, `--add-pattern`, `--remove-pattern` or `--priority`.
 Where several policies claim the same index, the highest `priority` wins.
 
+## Policies kept in a file
+
+`osm ism policy apply` stores a whole policy document. The file holds
+`{"policy": {...}}` and names the policy in `policy.policy_id`. A policy that
+does not exist is created; an existing one is overwritten under the sequence
+number read just before, so a concurrent edit fails with HTTP 409. Every run
+writes, and each write advances the policy version:
+
+```bash
+osm ism policy apply retention.json
+osm ism change-policy 'logs-*' logs-retention
+```
+
+Indices already enrolled keep the version they hold until `change-policy` moves
+them.
+
 ## Policies that only mark ownership
 
 An index with no policy counts as unmanaged, which makes unmanaged-index alerts

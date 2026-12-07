@@ -382,6 +382,49 @@ def print_policy_created(result):
     print(f"      claims:   {', '.join(patterns) if patterns else '(no ism_template)'}")
 
 
+def apply_policy(client, path):
+    """Store the policy document in `path`, creating or overwriting it.
+
+    The file holds `{"policy": {...}}` and names its target in
+    `policy.policy_id`. An existing policy is overwritten under the sequence
+    number just read, so a concurrent edit fails with HTTP 409. Indices already
+    enrolled stay on the version they hold until `ism change-policy` moves them.
+    """
+    try:
+        with open(path) as handle:
+            document = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise ApiError(f"Cannot read policy file {path}: {error}")
+    policy = document.get("policy") if isinstance(document, dict) else None
+    name = policy.get("policy_id") if isinstance(policy, dict) else None
+    if not name:
+        raise ApiError(f"{path} must hold {{\"policy\": {{\"policy_id\": ...}}}}")
+
+    endpoint = f"_plugins/_ism/policies/{name}"
+    current = client.request("GET", endpoint)
+    if current.status_code == 404:
+        seq_no = None
+    elif current.ok:
+        stored = current.json()
+        seq_no = stored["_seq_no"]
+        endpoint += f"?if_seq_no={seq_no}&if_primary_term={stored['_primary_term']}"
+    else:
+        raise ApiError(f"GET {endpoint} -> HTTP {current.status_code}: "
+                       f"{current.text.strip()}")
+
+    written = client.fetch(endpoint, method="PUT", json={"policy": policy})
+    return {"policy": name, "seq_no": seq_no, "new_seq_no": written.get("_seq_no")}
+
+
+def print_policy_applied(result):
+    if result["seq_no"] is None:
+        print(f"  {GREEN}✓{RESET} created {result['policy']}  "
+              f"_seq_no {result['new_seq_no']}")
+    else:
+        print(f"  {GREEN}✓{RESET} updated {result['policy']}  "
+              f"_seq_no {result['seq_no']} -> {result['new_seq_no']}")
+
+
 def _apply_conditions(conditions, updates):
     """Merge `updates` into `conditions`; the value "none" drops a key."""
     for key, value in updates.items():
